@@ -47,6 +47,9 @@ export default function App() {
   };
 
   useEffect(() => {
+    // Précharge three.js (booster et jeton) pendant que l'utilisateur est sur l'accueil.
+    void import('./features/booster/PackScene');
+    void import('./features/token/CoinScene');
     return () => {
       soundTimers.current.forEach(window.clearTimeout);
     };
@@ -264,6 +267,7 @@ export default function App() {
             canReveal={revealed.length === totalCards}
             tokenVisible={tokenVisible}
             token={draw.token}
+            animate={animationsEnabled}
             onReveal={() => setTokenVisible(true)}
             onReroll={() =>
               setDraw(current =>

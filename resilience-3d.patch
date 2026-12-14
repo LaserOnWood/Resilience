@@ -1,0 +1,1417 @@
+diff --git a/package.json b/package.json
+index 7709929..1823c99 100644
+--- a/package.json
++++ b/package.json
+@@ -15,3 +15,4 @@
+     "react": "^19.2.0",
+-    "react-dom": "^19.2.0"
++    "react-dom": "^19.2.0",
++    "three": "^0.170.0"
+   },
+@@ -21,2 +22,3 @@
+     "@types/react-dom": "^19.2.0",
++    "@types/three": "^0.170.0",
+     "@vitejs/plugin-react": "^5.0.0",
+diff --git a/src/App.tsx b/src/App.tsx
+index 9527d7b..a0eb8e1 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -9,2 +9,5 @@ export default function App() {
+   useEffect(() => {
++    // Précharge three.js (booster et jeton) pendant que l'utilisateur est sur l'accueil.
++    void import('./features/booster/PackScene');
++    void import('./features/token/CoinScene');
+     return () => {
+@@ -20,2 +23,3 @@ export default function App() {
+             token={draw.token}
++            animate={animationsEnabled}
+             onReveal={() => setTokenVisible(true)}
+diff --git a/src/features/booster/BoosterFeature.tsx b/src/features/booster/BoosterFeature.tsx
+index bcc8bde..4f14317 100644
+--- a/src/features/booster/BoosterFeature.tsx
++++ b/src/features/booster/BoosterFeature.tsx
+@@ -1 +1,5 @@
++import { lazy, Suspense, useState } from 'react';
++
++const PackScene = lazy(() => import('./PackScene'));
++
+ interface BoosterFeatureProps {
+@@ -12,2 +16,4 @@ export default function BoosterFeature({
+ }: BoosterFeatureProps) {
++  const [fallback, setFallback] = useState(false);
++
+   return (
+@@ -16,35 +22,47 @@ export default function BoosterFeature({
+ 
+-      <div
+-        className={`packet${opening ? ' opening' : ''}`}
+-        aria-hidden="true"
+-        onAnimationEnd={event => {
+-          if (
+-            !opening ||
+-            event.target !== event.currentTarget ||
+-            event.animationName !== 'packet-opening'
+-          ) {
+-            return;
+-          }
++      {fallback ? (
++        <div
++          className={`packet${opening ? ' opening' : ''}`}
++          aria-hidden="true"
++          onAnimationEnd={event => {
++            if (
++              !opening ||
++              event.target !== event.currentTarget ||
++              event.animationName !== 'packet-opening'
++            ) {
++              return;
++            }
+ 
+-          onOpeningComplete();
+-        }}
+-      >
+-        <span className="packet-opening-gap" />
+-        <span className="packet-lip packet-lip-top" />
+-        <span className="packet-lip packet-lip-bottom" />
+-        <span className="packet-tear" />
+-        <span className="packet-top-seal" />
+-        <span className="packet-light" />
++            onOpeningComplete();
++          }}
++        >
++          <span className="packet-opening-gap" />
++          <span className="packet-lip packet-lip-top" />
++          <span className="packet-lip packet-lip-bottom" />
++          <span className="packet-tear" />
++          <span className="packet-top-seal" />
++          <span className="packet-light" />
+ 
+-        <span className="packet-emblem" aria-hidden="true">
+-          <img
+-            src="/images/branding/embleme-resilience-transparent.png"
+-            alt=""
+-            className="packet-emblem-image"
+-          />
+-        </span>
++          <span className="packet-emblem" aria-hidden="true">
++            <img
++              src="/images/branding/embleme-resilience-transparent.png"
++              alt=""
++              className="packet-emblem-image"
++            />
++          </span>
+ 
+-        <span className="packet-brand">RÉSILIENCE</span>
+-        <span className="packet-edition">ÉDITION COLLECTOR</span>
+-      </div>
++          <span className="packet-brand">RÉSILIENCE</span>
++          <span className="packet-edition">ÉDITION COLLECTOR</span>
++        </div>
++      ) : (
++        <div className="packet-stage" aria-hidden="true">
++          <Suspense fallback={null}>
++            <PackScene
++              opening={opening}
++              onOpeningComplete={onOpeningComplete}
++              onFallback={() => setFallback(true)}
++            />
++          </Suspense>
++        </div>
++      )}
+ 
+diff --git a/src/features/booster/PackScene.tsx b/src/features/booster/PackScene.tsx
+new file mode 100644
+index 0000000..1f87398
+--- /dev/null
++++ b/src/features/booster/PackScene.tsx
+@@ -0,0 +1,573 @@
++import { useEffect, useRef } from 'react';
++import * as THREE from 'three';
++import {
++  clamp,
++  createEnvironment,
++  createRenderer,
++  disposeObject,
++  fillSpacedText,
++  loadImage,
++  makeRadialTexture,
++  sampleFrames,
++} from '../../lib/three/utils';
++
++interface PackSceneProps {
++  opening: boolean;
++  onOpeningComplete: () => void;
++  onFallback: () => void;
++}
++
++const EMBLEM_SRC = '/images/branding/embleme-resilience-transparent.png';
++
++// Dimensions (190 × 270 px d'origine → 1,9 × 2,7 unités)
++const W = 1.9;
++const H = 2.7;
++const DEPTH = 0.2; // bombé du sachet
++const SEAL = 0.2; // hauteur des soudures
++const YC = H / 2 - SEAL; // limite corps / soudure haute
++const THICK = 0.012;
++const DURATION = 2.4;
++
++/* ---------- Textures ---------- */
++
++function drawPackTexture(emblem: HTMLImageElement | null, edition: string) {
++  const w = 512;
++  const h = Math.round((w * H) / W);
++  const u = w / 190; // 1 px CSS d'origine
++  const c = document.createElement('canvas');
++  c.width = w;
++  c.height = h;
++  const g = c.getContext('2d')!;
++
++  const bg = g.createLinearGradient(0, 0, w, h);
++  bg.addColorStop(0, '#59172c');
++  bg.addColorStop(0.35, '#260d19');
++  bg.addColorStop(0.62, '#491326');
++  bg.addColorStop(1, '#170b13');
++  g.fillStyle = bg;
++  g.fillRect(0, 0, w, h);
++
++  const sheen = g.createLinearGradient(0, h * 0.1, w, h * 0.55);
++  sheen.addColorStop(0.15, 'rgba(255,255,255,0)');
++  sheen.addColorStop(0.35, 'rgba(255,255,255,0.09)');
++  sheen.addColorStop(0.6, 'rgba(255,255,255,0)');
++  g.fillStyle = sheen;
++  g.fillRect(0, 0, w, h);
++
++  g.strokeStyle = '#c7a66b';
++  g.lineWidth = 5;
++  g.strokeRect(3, 3, w - 6, h - 6);
++  g.strokeStyle = 'rgba(199,166,107,0.45)';
++  g.lineWidth = 2;
++  g.strokeRect(20, 20, w - 40, h - 40);
++
++  // Soudures
++  const seal = Math.round((h * SEAL) / H);
++  const colors = ['#a77b45', '#f0d8a0', '#46232b', '#a77b45'];
++  for (const y0 of [0, h - seal]) {
++    for (let x = 0, i = 0; x < w; x += 3, i++) {
++      g.fillStyle = colors[i % 4];
++      g.fillRect(x, y0, 3, seal);
++    }
++    g.fillStyle = 'rgba(0,0,0,0.28)';
++    g.fillRect(0, y0 === 0 ? seal - 3 : y0, w, 3);
++  }
++
++  // Emblème, marque, édition
++  const cx = w / 2;
++  const ey = h * 0.37;
++  const er = 29 * u;
++  g.strokeStyle = '#c7a66b';
++  g.lineWidth = 3;
++  g.beginPath();
++  g.arc(cx, ey, er, 0, Math.PI * 2);
++  g.stroke();
++  if (emblem) {
++    const s = er * 2 * 0.9;
++    g.drawImage(emblem, cx - s / 2, ey - s / 2, s, s);
++  }
++
++  g.textBaseline = 'middle';
++  g.shadowColor = 'rgba(0,0,0,0.6)';
++  g.shadowBlur = 8;
++  g.fillStyle = '#f3e7d5';
++  g.font = `700 ${20 * u}px Georgia, "Times New Roman", serif`;
++  fillSpacedText(g, 'RÉSILIENCE', cx, h * 0.57, 0.13 * 20 * u);
++  g.shadowBlur = 0;
++
++  g.fillStyle = '#f0d8a0';
++  g.font = `700 ${9.3 * u}px Inter, system-ui, sans-serif`;
++  const ty = h * 0.69;
++  const tw = fillSpacedText(g, edition, cx, ty, 0.16 * 9.3 * u);
++  g.strokeStyle = '#c7a66b';
++  g.lineWidth = 2;
++  for (const dy of [-8 * u, 8 * u]) {
++    g.beginPath();
++    g.moveTo(cx - tw / 2 - 7 * u, ty + dy);
++    g.lineTo(cx + tw / 2 + 7 * u, ty + dy);
++    g.stroke();
++  }
++
++  const tex = new THREE.CanvasTexture(c);
++  tex.colorSpace = THREE.SRGBColorSpace;
++  tex.anisotropy = 8;
++  return tex;
++}
++
++/** Relief : crans des soudures + froissements discrets. */
++function drawPackBump() {
++  const w = 512;
++  const h = Math.round((w * H) / W);
++  const c = document.createElement('canvas');
++  c.width = w;
++  c.height = h;
++  const g = c.getContext('2d')!;
++  g.fillStyle = '#808080';
++  g.fillRect(0, 0, w, h);
++
++  const seal = Math.round((h * SEAL) / H);
++  for (const y0 of [0, h - seal]) {
++    for (let x = 0, i = 0; x < w; x += 3, i++) {
++      g.fillStyle = i % 2 ? '#d0d0d0' : '#303030';
++      g.fillRect(x, y0, 3, seal);
++    }
++  }
++
++  g.lineCap = 'round';
++  for (let i = 0; i < 22; i++) {
++    const x = Math.random() * w;
++    const y = seal + Math.random() * (h - seal * 2);
++    const a = ((Math.random() > 0.5 ? 1 : -1) * (20 + Math.random() * 50) * Math.PI) / 180;
++    const len = 100 + Math.random() * 160;
++    for (const [off, col] of [[0, 'rgba(255,255,255,0.18)'], [3, 'rgba(0,0,0,0.18)']] as const) {
++      g.strokeStyle = col;
++      g.lineWidth = 2;
++      g.beginPath();
++      g.moveTo(x + off, y);
++      g.lineTo(x + off + Math.cos(a) * len, y + Math.sin(a) * len);
++      g.stroke();
++    }
++  }
++  return new THREE.CanvasTexture(c);
++}
++
++function makePackMaterial(map: THREE.Texture, bumpMap: THREE.Texture) {
++  return new THREE.MeshPhysicalMaterial({
++    map,
++    bumpMap,
++    bumpScale: 1.5,
++    metalness: 0.75,
++    roughness: 0.34,
++    clearcoat: 0.7,
++    clearcoatRoughness: 0.25,
++    envMapIntensity: 1.1,
++    side: THREE.DoubleSide,
++  });
++}
++
++/* ---------- Géométrie ---------- */
++
++interface Panel {
++  mesh: THREE.Mesh;
++  geometry: THREE.BufferGeometry;
++  base: Float32Array;
++  weight: Float32Array;
++  side: 1 | -1;
++}
++
++function bulge(x: number, y: number) {
++  const nx = Math.min(1, Math.abs(x) / (W / 2));
++  const ty = Math.min(1, Math.abs(y) / YC);
++  return DEPTH * Math.sqrt(1 - nx * nx) * (1 - ty ** 3);
++}
++
++function buildPanel(
++  yMin: number,
++  yMax: number,
++  side: 1 | -1,
++  material: THREE.Material,
++  pivotY = 0,
++): Panel {
++  const segY = Math.max(2, Math.round(((yMax - yMin) / H) * 64));
++  const geometry = new THREE.PlaneGeometry(W, yMax - yMin, 32, segY);
++  const pos = geometry.attributes.position as THREE.BufferAttribute;
++  const uv = geometry.attributes.uv as THREE.BufferAttribute;
++  const base = new Float32Array(pos.count);
++  const weight = new Float32Array(pos.count);
++  const centre = (yMin + yMax) / 2;
++
++  for (let i = 0; i < pos.count; i++) {
++    const x = pos.getX(i);
++    const y = pos.getY(i) + centre;
++    const z = side * (THICK + bulge(x, y));
++    const nx = Math.abs(x) / (W / 2);
++    const f = clamp((y - (YC - 0.6)) / 0.6);
++
++    pos.setXYZ(i, x, y - pivotY, z);
++    uv.setXY(i, side === 1 ? (x + W / 2) / W : 1 - (x + W / 2) / W, (y + H / 2) / H);
++    base[i] = z;
++    weight[i] = f * f * Math.pow(1 - nx * nx, 0.7); // poids de l'ouverture (haut du corps)
++  }
++
++  if (side === -1) {
++    const idx = geometry.index!;
++    for (let i = 0; i < idx.count; i += 3) {
++      const a = idx.getX(i);
++      const c = idx.getX(i + 2);
++      idx.setX(i, c);
++      idx.setX(i + 2, a);
++    }
++    idx.needsUpdate = true;
++  }
++  geometry.computeVertexNormals();
++
++  const mesh = new THREE.Mesh(geometry, material);
++  mesh.frustumCulled = false;
++  return { mesh, geometry, base, weight, side };
++}
++
++function setOpen(panel: Panel, amount: number) {
++  const pos = panel.geometry.attributes.position as THREE.BufferAttribute;
++  for (let i = 0; i < pos.count; i++) {
++    pos.setZ(i, panel.base[i] + panel.side * amount * panel.weight[i]);
++  }
++  pos.needsUpdate = true;
++  panel.geometry.computeVertexNormals();
++}
++
++/* ---------- Scène ---------- */
++
++function startPackScene(
++  canvas: HTMLCanvasElement,
++  emblem: HTMLImageElement | null,
++  isOpening: () => boolean,
++  onComplete: () => void,
++): () => void {
++  const renderer = createRenderer(canvas);
++  const scene = new THREE.Scene();
++  const envTarget = createEnvironment(renderer, scene);
++
++  // Fenêtre visible : 4 unités de haut (fov = 2·atan(2/10))
++  const camera = new THREE.PerspectiveCamera(22.62, 3 / 4, 0.1, 50);
++  camera.position.set(0, 0, 10);
++
++  const bump = drawPackBump();
++  const frontMat = makePackMaterial(drawPackTexture(emblem, 'ÉDITION COLLECTOR'), bump);
++  const backMat = makePackMaterial(drawPackTexture(emblem, 'CONSENTEMENT AVANT TOUT'), bump);
++  const stripFrontMat = frontMat.clone();
++  const stripBackMat = backMat.clone();
++  stripFrontMat.transparent = true;
++  stripBackMat.transparent = true;
++
++  const pack = new THREE.Group();
++  scene.add(pack);
++
++  const bodyFront = buildPanel(-H / 2, YC, 1, frontMat);
++  const bodyBack = buildPanel(-H / 2, YC, -1, backMat);
++  pack.add(bodyFront.mesh, bodyBack.mesh);
++
++  // Soudure supérieure : pièce séparée, arrachée à l'ouverture
++  const stripCenter = (YC + H / 2) / 2;
++  const strip = new THREE.Group();
++  strip.position.set(0, stripCenter, 0);
++  strip.add(
++    buildPanel(YC, H / 2, 1, stripFrontMat, stripCenter).mesh,
++    buildPanel(YC, H / 2, -1, stripBackMat, stripCenter).mesh,
++  );
++  pack.add(strip);
++
++  // Ligne de déchirure
++  const tearW = W * 0.95;
++  const tearGeo = new THREE.PlaneGeometry(tearW, 0.035);
++  tearGeo.translate(tearW / 2, 0, 0);
++  const tearMat = new THREE.MeshBasicMaterial({
++    color: 0xfff3c4,
++    transparent: true,
++    blending: THREE.AdditiveBlending,
++    depthWrite: false,
++  });
++  const tear = new THREE.Mesh(tearGeo, tearMat);
++  tear.position.set(-tearW / 2, YC, 0.05);
++  tear.visible = false;
++  pack.add(tear);
++
++  // Lumière qui s'échappe
++  const glowMat = new THREE.SpriteMaterial({
++    map: makeRadialTexture([
++      [0, 'rgba(255,248,217,1)'],
++      [0.18, 'rgba(240,216,160,0.8)'],
++      [0.42, 'rgba(199,166,107,0.33)'],
++      [1, 'rgba(0,0,0,0)'],
++    ]),
++    blending: THREE.AdditiveBlending,
++    transparent: true,
++    depthWrite: false,
++    opacity: 0,
++  });
++  const glow = new THREE.Sprite(glowMat);
++  glow.position.set(0, YC + 0.05, 0.4);
++  pack.add(glow);
++
++  const inner = new THREE.PointLight(0xffd9a0, 0, 6, 2);
++  inner.position.set(0, YC - 0.05, 0.05);
++  pack.add(inner);
++
++  const key = new THREE.DirectionalLight(0xfff0d8, 1.4);
++  key.position.set(2.5, 3, 4);
++  const rim = new THREE.DirectionalLight(0xa3284b, 1.2);
++  rim.position.set(-3, -1, -2);
++  scene.add(key, rim);
++
++  // Étincelles
++  const N = 46;
++  const LIFE = 1.3;
++  const sparkPos = new Float32Array(N * 3);
++  const sparkCol = new Float32Array(N * 3);
++  const sparkVel = new Float32Array(N * 3);
++  const sparkAge = new Float32Array(N).fill(99);
++  const sparkGeo = new THREE.BufferGeometry();
++  sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
++  sparkGeo.setAttribute('color', new THREE.BufferAttribute(sparkCol, 3));
++  const sparks = new THREE.Points(
++    sparkGeo,
++    new THREE.PointsMaterial({
++      size: 0.16,
++      map: makeRadialTexture([
++        [0, 'rgba(255,255,255,1)'],
++        [0.3, 'rgba(255,230,170,0.8)'],
++        [1, 'rgba(255,220,150,0)'],
++      ], 64),
++      vertexColors: true,
++      transparent: true,
++      depthWrite: false,
++      blending: THREE.AdditiveBlending,
++    }),
++  );
++  sparks.frustumCulled = false;
++  scene.add(sparks);
++
++  const spawnSparks = () => {
++    pack.updateMatrixWorld(true);
++    const v = new THREE.Vector3();
++    for (let i = 0; i < N; i++) {
++      v.set((Math.random() - 0.5) * W * 0.9, YC, 0.05);
++      pack.localToWorld(v);
++      sparkPos.set([v.x, v.y, v.z], i * 3);
++      sparkVel.set(
++        [(Math.random() - 0.5) * 1.6, 0.8 + Math.random() * 1.6, (Math.random() - 0.2) * 1.0],
++        i * 3,
++      );
++      sparkAge[i] = -Math.random() * 0.5;
++    }
++  };
++
++  const updateSparks = (dt: number) => {
++    let any = false;
++    for (let i = 0; i < N; i++) {
++      const a = sparkAge[i];
++      if (a >= LIFE) continue;
++      any = true;
++      sparkAge[i] = a + dt;
++      if (a < 0) continue;
++      sparkVel[i * 3 + 1] -= 0.7 * dt;
++      for (let j = 0; j < 3; j++) sparkPos[i * 3 + j] += sparkVel[i * 3 + j] * dt;
++      const f = sparkAge[i] >= LIFE ? 0 : 1 - a / LIFE;
++      sparkCol[i * 3] = f;
++      sparkCol[i * 3 + 1] = f * 0.86;
++      sparkCol[i * 3 + 2] = f * 0.55;
++    }
++    if (any) {
++      (sparkGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
++      (sparkGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
++    }
++  };
++
++  /* ---- État d'animation ---- */
++  let lastOpen = 0;
++  let burst = false;
++  let startedAt: number | null = null;
++  let done = false;
++  let last = performance.now() / 1000;
++  let raf = 0;
++  const pointer = { x: 0, y: 0, tx: 0, ty: 0 };
++
++  const reset = () => {
++    pack.scale.setScalar(1);
++    pack.rotation.z = 0;
++    renderer.toneMappingExposure = 1;
++    if (lastOpen !== 0) {
++      setOpen(bodyFront, 0);
++      setOpen(bodyBack, 0);
++      lastOpen = 0;
++    }
++    tear.visible = false;
++    strip.position.set(0, stripCenter, 0);
++    strip.rotation.set(0, 0, 0);
++    stripFrontMat.opacity = 1;
++    stripBackMat.opacity = 1;
++    inner.intensity = 0;
++    glowMat.opacity = 0;
++    canvas.style.opacity = '1';
++    burst = false;
++    sparkAge.fill(99);
++    sparkCol.fill(0);
++    (sparkGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
++  };
++
++  const animateOpening = (p: number) => {
++    const k = (a: number, b: number) => clamp((p - a) / (b - a));
++
++    pack.scale.setScalar(
++      sampleFrames(p, [[0, 1], [0.15, 1.035], [0.3, 1.05], [0.43, 1.08], [0.6, 1.12], [0.78, 1.16], [0.9, 1.22], [1, 0.8]]),
++    );
++    pack.rotation.z = Math.sin(p * 38) * 0.045 * clamp(p / 0.15) * (1 - k(0.43, 0.6));
++    renderer.toneMappingExposure = sampleFrames(p, [[0, 1], [0.43, 1.4], [0.6, 1.7], [0.78, 2.1], [1, 2.4]]);
++
++    // Le sachet s'entrouvre
++    const open = 0.34 * k(0.43, 0.82);
++    if (Math.abs(open - lastOpen) > 1e-4) {
++      setOpen(bodyFront, open);
++      setOpen(bodyBack, open);
++      lastOpen = open;
++    }
++
++    // Déchirure
++    tear.visible = p > 0.29 && p < 0.88;
++    tear.scale.x = Math.max(0.001, k(0.29, 0.46));
++    tearMat.opacity = 1 - k(0.65, 0.86);
++
++    // Soudure arrachée
++    const s = k(0.45, 1);
++    strip.position.set(
++      0.7 * Math.pow(s, 1.2),
++      stripCenter + 1.3 * Math.pow(s, 0.9) - 0.5 * s * s,
++      0.6 * s,
++    );
++    strip.rotation.set(0.8 * s, 0, -0.96 * s);
++    const stripOpacity = 1 - k(0.7, 1);
++    stripFrontMat.opacity = stripOpacity;
++    stripBackMat.opacity = stripOpacity;
++
++    // Lumière
++    inner.intensity = 14 * sampleFrames(p, [[0, 0], [0.43, 0], [0.55, 0.6], [0.75, 1], [0.9, 0.8], [1, 0.2]]);
++    glowMat.opacity = sampleFrames(p, [[0, 0], [0.43, 0], [0.55, 0.8], [0.75, 1], [0.9, 0.9], [1, 0]]);
++    glow.scale.setScalar(0.6 + 3.4 * k(0.43, 1));
++
++    if (!burst && p >= 0.43) {
++      burst = true;
++      spawnSparks();
++    }
++    canvas.style.opacity = String(1 - k(0.8, 1));
++  };
++
++  const frame = () => {
++    raf = requestAnimationFrame(frame);
++    const now = performance.now() / 1000;
++    const dt = Math.min(0.05, now - last);
++    last = now;
++
++    pointer.x += (pointer.tx - pointer.x) * 0.06;
++    pointer.y += (pointer.ty - pointer.y) * 0.06;
++
++    const wantOpen = isOpening();
++    if (wantOpen && startedAt === null) startedAt = now;
++    if (!wantOpen && startedAt !== null) {
++      startedAt = null;
++      done = false;
++      reset();
++    }
++
++    const p = startedAt === null ? 0 : Math.min(1, (now - startedAt) / DURATION);
++    const idle = 1 - clamp(p / 0.2);
++    pack.position.y = Math.sin(now * 1.3) * 0.05 * idle;
++    pack.rotation.y = (Math.sin(now * 0.7) * 0.18 + pointer.x * 0.4) * idle;
++    pack.rotation.x = (pointer.y * 0.25 + Math.sin(now * 0.9) * 0.03) * idle;
++    key.position.x = Math.sin(now * 0.8) * 3; // le reflet glisse sur la feuille
++
++    if (startedAt !== null) animateOpening(p);
++    updateSparks(dt);
++    renderer.render(scene, camera);
++
++    if (p >= 1 && !done) {
++      done = true;
++      onComplete();
++    }
++  };
++
++  const onMove = (e: PointerEvent) => {
++    const r = canvas.getBoundingClientRect();
++    pointer.tx = clamp(((e.clientX - (r.left + r.width / 2)) / window.innerWidth) * 2, -1, 1);
++    pointer.ty = clamp(((e.clientY - (r.top + r.height / 2)) / window.innerHeight) * 2, -1, 1);
++  };
++  window.addEventListener('pointermove', onMove, { passive: true });
++
++  const resize = () => {
++    const w = canvas.clientWidth;
++    const h = canvas.clientHeight;
++    if (!w || !h) return;
++    renderer.setSize(w, h, false);
++    camera.aspect = w / h;
++    camera.updateProjectionMatrix();
++  };
++  const ro = new ResizeObserver(resize);
++  ro.observe(canvas);
++  resize();
++
++  reset();
++  frame();
++
++  return () => {
++    cancelAnimationFrame(raf);
++    ro.disconnect();
++    window.removeEventListener('pointermove', onMove);
++    disposeObject(scene);
++    envTarget.dispose();
++    renderer.dispose();
++  };
++}
++
++/* ---------- Composant ---------- */
++
++export default function PackScene({ opening, onOpeningComplete, onFallback }: PackSceneProps) {
++  const canvasRef = useRef<HTMLCanvasElement>(null);
++  const openingRef = useRef(opening);
++  const completeRef = useRef(onOpeningComplete);
++  const fallbackRef = useRef(onFallback);
++
++  useEffect(() => {
++    openingRef.current = opening;
++    completeRef.current = onOpeningComplete;
++    fallbackRef.current = onFallback;
++  }, [opening, onOpeningComplete, onFallback]);
++
++  useEffect(() => {
++    const canvas = canvasRef.current;
++    if (!canvas) return;
++
++    let disposed = false;
++    let teardown: (() => void) | undefined;
++
++    loadImage(EMBLEM_SRC)
++      .catch(() => null)
++      .then(emblem => {
++        if (disposed) return;
++        try {
++          teardown = startPackScene(
++            canvas,
++            emblem,
++            () => openingRef.current,
++            () => completeRef.current(),
++          );
++        } catch {
++          fallbackRef.current(); // WebGL indisponible : retour au rendu CSS
++        }
++      });
++
++    return () => {
++      disposed = true;
++      teardown?.();
++    };
++  }, []);
++
++  return <canvas ref={canvasRef} />;
++}
+diff --git a/src/features/token/CoinScene.tsx b/src/features/token/CoinScene.tsx
+new file mode 100644
+index 0000000..8685116
+--- /dev/null
++++ b/src/features/token/CoinScene.tsx
+@@ -0,0 +1,448 @@
++import { useEffect, useRef } from 'react';
++import * as THREE from 'three';
++import {
++  clamp,
++  createEnvironment,
++  createRenderer,
++  disposeObject,
++  fillSpacedText,
++  loadImage,
++  makeRadialTexture,
++  sampleFrames,
++} from '../../lib/three/utils';
++
++interface CoinSceneProps {
++  revealed: boolean;
++  animate: boolean;
++  onFallback: () => void;
++}
++
++const EMBLEM_SRC = '/images/branding/embleme-resilience-transparent.png';
++const R = 1; // rayon
++const T = 0.13; // épaisseur
++const HEIGHT = 1.9; // hauteur du lancer
++const TOSS = 1.75; // durée du vol (s)
++const TOTAL = 2.35; // durée totale (s)
++
++/* ---------- Textures ---------- */
++
++/** Emblème en niveaux de gris éclaircis (équivalent de grayscale + brightness). */
++function grayEmblem(img: HTMLImageElement, size: number) {
++  const c = document.createElement('canvas');
++  c.width = c.height = size;
++  const g = c.getContext('2d')!;
++  const sc = size / Math.max(img.naturalWidth, img.naturalHeight);
++  const w = img.naturalWidth * sc;
++  const h = img.naturalHeight * sc;
++  g.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
++  const d = g.getImageData(0, 0, size, size);
++  const a = d.data;
++  for (let i = 0; i < a.length; i += 4) {
++    const l = Math.min(255, (a[i] * 0.299 + a[i + 1] * 0.587 + a[i + 2] * 0.114) * 1.8);
++    a[i] = a[i + 1] = a[i + 2] = l;
++  }
++  g.putImageData(d, 0, 0);
++  return c;
++}
++
++function drawCoinFace(emblem: HTMLCanvasElement | null, question: boolean) {
++  const S = 1024;
++  const c = S / 2;
++  const cv = document.createElement('canvas');
++  cv.width = cv.height = S;
++  const g = cv.getContext('2d')!;
++
++  const bg = g.createRadialGradient(c, S * 0.38, 0, c, S * 0.38, S * 0.7);
++  bg.addColorStop(0, '#748196');
++  bg.addColorStop(0.38, '#384355');
++  bg.addColorStop(0.67, '#202938');
++  bg.addColorStop(1, '#101621');
++  g.fillStyle = bg;
++  g.fillRect(0, 0, S, S);
++
++  g.strokeStyle = 'rgba(219,228,240,0.16)';
++  g.lineWidth = 3;
++  for (let i = 0; i < 24; i++) {
++    const a = (i / 24) * Math.PI * 2;
++    g.beginPath();
++    g.moveTo(c + Math.cos(a) * 400, c + Math.sin(a) * 400);
++    g.lineTo(c + Math.cos(a) * 440, c + Math.sin(a) * 440);
++    g.stroke();
++  }
++  g.strokeStyle = 'rgba(212,222,236,0.6)';
++  g.lineWidth = 4;
++  g.beginPath();
++  g.arc(c, c, 440, 0, Math.PI * 2);
++  g.stroke();
++  g.strokeStyle = 'rgba(213,222,235,0.47)';
++  g.lineWidth = 3;
++  g.setLineDash([14, 10]);
++  g.beginPath();
++  g.arc(c, c, 380, 0, Math.PI * 2);
++  g.stroke();
++  g.setLineDash([]);
++
++  if (emblem) g.drawImage(emblem, c - 292, c - 292, 584, 584);
++
++  if (question) {
++    g.fillStyle = 'rgba(23,30,43,0.95)';
++    g.strokeStyle = 'rgba(219,227,238,0.8)';
++    g.lineWidth = 4;
++    g.beginPath();
++    g.arc(c, c, 169, 0, Math.PI * 2);
++    g.fill();
++    g.stroke();
++    g.fillStyle = '#f0f3f8';
++    g.font = '700 190px Georgia, "Times New Roman", serif';
++    g.textAlign = 'center';
++    g.textBaseline = 'middle';
++    g.fillText('?', c, c + 8);
++  }
++
++  g.fillStyle = '#e7edf7';
++  g.font = '700 60px Georgia, "Times New Roman", serif';
++  g.textBaseline = 'middle';
++  g.shadowColor = '#000';
++  g.shadowBlur = 6;
++  fillSpacedText(g, 'RÉSILIENCE', c, 900, 12);
++
++  const tex = new THREE.CanvasTexture(cv);
++  tex.colorSpace = THREE.SRGBColorSpace;
++  tex.anisotropy = 8;
++  return tex;
++}
++
++/** Tranche cannelée. */
++function drawEdge() {
++  const w = 1024;
++  const reeds = 96;
++  const c = document.createElement('canvas');
++  c.width = w;
++  c.height = 8;
++  const g = c.getContext('2d')!;
++  const cols = ['#e4ebf5', '#596575', '#aeb9c8'];
++  const rw = w / reeds;
++  for (let i = 0; i < reeds; i++) {
++    cols.forEach((col, j) => {
++      g.fillStyle = col;
++      g.fillRect(i * rw + (j * rw) / 3, 0, rw / 3 + 1, 8);
++    });
++  }
++  const tex = new THREE.CanvasTexture(c);
++  tex.colorSpace = THREE.SRGBColorSpace;
++  return tex;
++}
++
++/* ---------- Scène ---------- */
++
++function startCoinScene(
++  canvas: HTMLCanvasElement,
++  emblemImg: HTMLImageElement | null,
++  isRevealed: () => boolean,
++  canAnimate: () => boolean,
++): () => void {
++  const renderer = createRenderer(canvas);
++  const scene = new THREE.Scene();
++  const envTarget = createEnvironment(renderer, scene);
++
++  // Fenêtre visible : 8 unités de haut, 5,2 de large (canvas 260 % × 400 % du jeton)
++  const camera = new THREE.PerspectiveCamera(36.87, 5.2 / 8, 0.1, 60);
++  camera.position.set(0, 0, 12);
++
++  const emblem = emblemImg ? grayEmblem(emblemImg, 584) : null;
++  const questionTex = drawCoinFace(emblem, true);
++  const plainTex = drawCoinFace(emblem, false);
++
++  const silver = new THREE.MeshStandardMaterial({
++    color: 0xdfe6ef,
++    metalness: 1,
++    roughness: 0.28,
++    envMapIntensity: 1.25,
++  });
++  const edgeMat = new THREE.MeshStandardMaterial({
++    map: drawEdge(),
++    metalness: 1,
++    roughness: 0.35,
++    envMapIntensity: 1.2,
++  });
++  const faceMat = new THREE.MeshStandardMaterial({
++    map: questionTex,
++    metalness: 0.55,
++    roughness: 0.42,
++    envMapIntensity: 0.9,
++  });
++
++  const coin = new THREE.Group();
++  scene.add(coin);
++
++  coin.add(new THREE.Mesh(new THREE.CylinderGeometry(R, R, T, 96, 1).rotateX(Math.PI / 2), edgeMat));
++
++  for (const side of [1, -1] as const) {
++    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.955, 0.05, 20, 96), silver);
++    rim.position.z = (side * T) / 2;
++    const disc = new THREE.Mesh(new THREE.CircleGeometry(0.915, 96), faceMat);
++    disc.position.z = (side * T) / 2 + side * 0.002;
++    if (side === -1) disc.rotation.y = Math.PI;
++    coin.add(rim, disc);
++  }
++
++  scene.add(new THREE.DirectionalLight(0xffffff, 1.2).translateX(2).translateY(3).translateZ(5));
++
++  // Halo et anneaux
++  const glowMat = new THREE.SpriteMaterial({
++    map: makeRadialTexture([
++      [0, 'rgba(200,225,255,0.9)'],
++      [0.35, 'rgba(141,185,255,0.35)'],
++      [1, 'rgba(0,0,0,0)'],
++    ]),
++    blending: THREE.AdditiveBlending,
++    transparent: true,
++    depthWrite: false,
++    opacity: 0,
++  });
++  const glow = new THREE.Sprite(glowMat);
++  glow.scale.setScalar(5);
++  scene.add(glow);
++
++  const makeRing = () => {
++    const mat = new THREE.MeshBasicMaterial({
++      color: 0xcbdaf0,
++      transparent: true,
++      opacity: 0,
++      blending: THREE.AdditiveBlending,
++      depthWrite: false,
++      side: THREE.DoubleSide,
++    });
++    const m = new THREE.Mesh(new THREE.RingGeometry(0.95, 1, 64), mat);
++    m.visible = false;
++    scene.add(m);
++    return m;
++  };
++  const rings = [makeRing(), makeRing()];
++
++  // Particules
++  const N = 36;
++  const LIFE = 1.25;
++  const pPos = new Float32Array(N * 3);
++  const pCol = new Float32Array(N * 3);
++  const pVel = new Float32Array(N * 3);
++  const pAge = new Float32Array(N).fill(99);
++  const pGeo = new THREE.BufferGeometry();
++  pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
++  pGeo.setAttribute('color', new THREE.BufferAttribute(pCol, 3));
++  const points = new THREE.Points(
++    pGeo,
++    new THREE.PointsMaterial({
++      size: 0.14,
++      map: makeRadialTexture([
++        [0, 'rgba(255,255,255,1)'],
++        [0.35, 'rgba(168,208,255,0.8)'],
++        [1, 'rgba(168,208,255,0)'],
++      ], 64),
++      vertexColors: true,
++      transparent: true,
++      depthWrite: false,
++      blending: THREE.AdditiveBlending,
++    }),
++  );
++  points.frustumCulled = false;
++  scene.add(points);
++
++  const spawn = () => {
++    for (let i = 0; i < N; i++) {
++      const a = Math.random() * Math.PI * 2;
++      const sp = 0.9 + Math.random() * 0.9;
++      pPos.set([coin.position.x, coin.position.y, 0.3], i * 3);
++      pVel.set([Math.cos(a) * sp, Math.sin(a) * sp, 0], i * 3);
++      pAge[i] = -Math.random() * 0.06;
++    }
++  };
++
++  const updateParticles = (dt: number) => {
++    let any = false;
++    for (let i = 0; i < N; i++) {
++      const a = pAge[i];
++      if (a >= LIFE) continue;
++      any = true;
++      pAge[i] = a + dt;
++      if (a < 0) continue;
++      pPos[i * 3] += pVel[i * 3] * dt;
++      pPos[i * 3 + 1] += pVel[i * 3 + 1] * dt;
++      const f = pAge[i] >= LIFE ? 0 : 1 - a / LIFE;
++      pCol[i * 3] = f * 0.75;
++      pCol[i * 3 + 1] = f * 0.88;
++      pCol[i * 3 + 2] = f;
++    }
++    if (any) {
++      (pGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
++      (pGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
++    }
++  };
++
++  /* ---- État ---- */
++  const swapFace = (revealed: boolean) => {
++    faceMat.map = revealed ? plainTex : questionTex;
++    faceMat.needsUpdate = true;
++  };
++
++  let wasRevealed = isRevealed();
++  swapFace(wasRevealed);
++  let revealAt: number | null = null;
++  let idleW = 1;
++  let last = performance.now() / 1000;
++  let raf = 0;
++  const pointer = { x: 0, y: 0, tx: 0, ty: 0 };
++
++  const frame = () => {
++    raf = requestAnimationFrame(frame);
++    const now = performance.now() / 1000;
++    const dt = Math.min(0.05, now - last);
++    last = now;
++
++    pointer.x += (pointer.tx - pointer.x) * 0.08;
++    pointer.y += (pointer.ty - pointer.y) * 0.08;
++
++    const rev = isRevealed();
++    if (rev && !wasRevealed) {
++      wasRevealed = true;
++      swapFace(true);
++      if (canAnimate()) {
++        revealAt = now;
++        pAge.fill(99);
++        pCol.fill(0);
++      }
++    } else if (!rev && wasRevealed) {
++      wasRevealed = false;
++      swapFace(false);
++      revealAt = null;
++    }
++
++    const t = revealAt === null ? -1 : now - revealAt;
++    const tossing = t >= 0 && t < TOTAL;
++
++    let y = 0;
++    let rx = 0;
++    let ry = 0;
++    let rz = 0;
++    let s = 1;
++
++    if (tossing) {
++      if (t < TOSS) {
++        const u = t / TOSS;
++        y = HEIGHT * 4 * u * (1 - u);
++        rx = Math.PI * 6 * (1 - (1 - u) * (1 - u)); // 3 tours, ralentis à l'arrivée
++        ry = 0.35 * Math.sin(u * Math.PI * 3) * (1 - u);
++        rz = 0.3 * Math.sin(u * Math.PI * 2) * (1 - u);
++        s = 1 + 0.14 * Math.sin(u * Math.PI);
++      } else {
++        const v = (t - TOSS) / (TOTAL - TOSS);
++        y = 0.22 * (1 - v) * (1 - v) * Math.abs(Math.sin(v * Math.PI * 2));
++        rx = 0.14 * Math.sin(v * Math.PI * 3) * (1 - v);
++      }
++    }
++
++    idleW += ((tossing ? 0 : 1) - idleW) * Math.min(1, dt * 6);
++    coin.position.y = y + Math.sin(now * 1.6) * 0.035 * idleW;
++    coin.rotation.set(
++      rx + pointer.y * 0.3 * idleW,
++      ry + (Math.sin(now * 0.8) * 0.14 + pointer.x * 0.5) * idleW,
++      rz,
++    );
++    coin.scale.setScalar(s);
++
++    // Anneaux et halo
++    rings.forEach((ring, i) => {
++      const u = clamp((t - (0.5 + i * 0.1)) / (1.05 + i * 0.2));
++      ring.visible = t >= 0 && u > 0 && u < 1;
++      if (!ring.visible) return;
++      ring.position.set(coin.position.x, coin.position.y, 0.1);
++      ring.scale.setScalar(0.6 + (2 + i * 0.6) * u);
++      (ring.material as THREE.MeshBasicMaterial).opacity = (u < 0.18 ? u / 0.18 : 1 - u) * 0.9;
++    });
++    glow.position.set(coin.position.x, coin.position.y, -0.4);
++    glowMat.opacity = t >= 0 ? sampleFrames(t, [[0, 0.1], [0.7, 0.6], [1.4, 0.3], [2.2, 0]]) : 0;
++
++    if (t >= 0.72 && t - dt < 0.72) spawn();
++    updateParticles(dt);
++
++    renderer.render(scene, camera);
++  };
++
++  const onMove = (e: PointerEvent) => {
++    const r = canvas.getBoundingClientRect();
++    pointer.tx = clamp(((e.clientX - (r.left + r.width / 2)) / window.innerWidth) * 2, -1, 1);
++    pointer.ty = clamp(((e.clientY - (r.top + r.height / 2)) / window.innerHeight) * 2, -1, 1);
++  };
++  window.addEventListener('pointermove', onMove, { passive: true });
++
++  const resize = () => {
++    const w = canvas.clientWidth;
++    const h = canvas.clientHeight;
++    if (!w || !h) return;
++    renderer.setSize(w, h, false);
++    camera.aspect = w / h;
++    camera.updateProjectionMatrix();
++  };
++  const ro = new ResizeObserver(resize);
++  ro.observe(canvas);
++  resize();
++
++  frame();
++
++  return () => {
++    cancelAnimationFrame(raf);
++    ro.disconnect();
++    window.removeEventListener('pointermove', onMove);
++    disposeObject(scene);
++    questionTex.dispose();
++    plainTex.dispose();
++    envTarget.dispose();
++    renderer.dispose();
++  };
++}
++
++/* ---------- Composant ---------- */
++
++export default function CoinScene({ revealed, animate, onFallback }: CoinSceneProps) {
++  const canvasRef = useRef<HTMLCanvasElement>(null);
++  const revealedRef = useRef(revealed);
++  const animateRef = useRef(animate);
++  const fallbackRef = useRef(onFallback);
++
++  useEffect(() => {
++    revealedRef.current = revealed;
++    animateRef.current = animate;
++    fallbackRef.current = onFallback;
++  }, [revealed, animate, onFallback]);
++
++  useEffect(() => {
++    const canvas = canvasRef.current;
++    if (!canvas) return;
++
++    let disposed = false;
++    let teardown: (() => void) | undefined;
++
++    loadImage(EMBLEM_SRC)
++      .catch(() => null)
++      .then(img => {
++        if (disposed) return;
++        try {
++          teardown = startCoinScene(
++            canvas,
++            img,
++            () => revealedRef.current,
++            () => animateRef.current,
++          );
++        } catch {
++          fallbackRef.current();
++        }
++      });
++
++    return () => {
++      disposed = true;
++      teardown?.();
++    };
++  }, []);
++
++  return <canvas ref={canvasRef} />;
++}
+diff --git a/src/features/token/TokenFeature.tsx b/src/features/token/TokenFeature.tsx
+index 58f213b..84c595d 100644
+--- a/src/features/token/TokenFeature.tsx
++++ b/src/features/token/TokenFeature.tsx
+@@ -1,3 +1,6 @@
++import { lazy, Suspense, useState } from 'react';
+ import type { TokenPhrase } from '../../types/game';
+ 
++const CoinScene = lazy(() => import('./CoinScene'));
++
+ interface TokenFeatureProps {
+@@ -6,2 +9,3 @@ interface TokenFeatureProps {
+   token: TokenPhrase;
++  animate: boolean;
+   onReveal: () => void;
+@@ -13,3 +17,4 @@ interface TokenFeatureProps {
+  * Affichage et interactions du jeton de Résilience.
+- * Les styles sont conservés dans styles/token.css.
++ * Rendu 3D (three.js) avec repli sur l'ancien rendu CSS si WebGL est indisponible.
++ * Les styles sont conservés dans styles/token.css et styles/three.css.
+  */
+@@ -19,2 +24,3 @@ export default function TokenFeature({
+   token,
++  animate,
+   onReveal,
+@@ -23,2 +29,5 @@ export default function TokenFeature({
+ }: TokenFeatureProps) {
++  const [fallback, setFallback] = useState(false);
++  const use3d = !fallback;
++
+   return (
+@@ -29,3 +38,3 @@ export default function TokenFeature({
+         onClick={onReveal}
+-        className={`coin${tokenVisible ? ' coin-revealed' : ''}`}
++        className={`coin${use3d ? ' coin-3d' : tokenVisible ? ' coin-revealed' : ''}`}
+         aria-label={tokenVisible ? 'Jeton révélé' : 'Lancer le jeton pour révéler la phrase'}
+@@ -33,19 +42,33 @@ export default function TokenFeature({
+       >
+-        <span className="coin-aura" aria-hidden="true" />
+-        <span className="coin-particles" aria-hidden="true">
+-          {Array.from({ length: 12 }, (_, i) => (
+-            <span key={i} className={`coin-particle particle-${i + 1}`} />
+-          ))}
+-        </span>
+-        <span className="coin-rim" aria-hidden="true">
+-          <span className="coin-face">
+-            <img
+-              src="/images/branding/embleme-resilience-transparent.png"
+-              alt=""
+-              className="coin-emblem"
+-            />
+-            {!tokenVisible && <span className="coin-question">?</span>}
+-            <span className="coin-inscription">RÉSILIENCE</span>
++        {use3d ? (
++          <span className="coin-scene" aria-hidden="true">
++            <Suspense fallback={null}>
++              <CoinScene
++                revealed={tokenVisible}
++                animate={animate}
++                onFallback={() => setFallback(true)}
++              />
++            </Suspense>
+           </span>
+-        </span>
++        ) : (
++          <>
++            <span className="coin-aura" aria-hidden="true" />
++            <span className="coin-particles" aria-hidden="true">
++              {Array.from({ length: 12 }, (_, i) => (
++                <span key={i} className={`coin-particle particle-${i + 1}`} />
++              ))}
++            </span>
++            <span className="coin-rim" aria-hidden="true">
++              <span className="coin-face">
++                <img
++                  src="/images/branding/embleme-resilience-transparent.png"
++                  alt=""
++                  className="coin-emblem"
++                />
++                {!tokenVisible && <span className="coin-question">?</span>}
++                <span className="coin-inscription">RÉSILIENCE</span>
++              </span>
++            </span>
++          </>
++        )}
+       </button>
+diff --git a/src/lib/three/utils.ts b/src/lib/three/utils.ts
+new file mode 100644
+index 0000000..f187535
+--- /dev/null
++++ b/src/lib/three/utils.ts
+@@ -0,0 +1,103 @@
++import * as THREE from 'three';
++import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
++
++export const clamp = (v: number, min = 0, max = 1) => Math.min(max, Math.max(min, v));
++
++/** Interpolation lissée entre des images clés [position, valeur]. */
++export function sampleFrames(
++  p: number,
++  frames: ReadonlyArray<readonly [number, number]>,
++): number {
++  if (p <= frames[0][0]) return frames[0][1];
++  for (let i = 1; i < frames.length; i++) {
++    const [p1, v1] = frames[i];
++    if (p <= p1) {
++      const [p0, v0] = frames[i - 1];
++      const t = (p - p0) / (p1 - p0);
++      return v0 + (v1 - v0) * t * t * (3 - 2 * t);
++    }
++  }
++  return frames[frames.length - 1][1];
++}
++
++export function createRenderer(canvas: HTMLCanvasElement) {
++  const renderer = new THREE.WebGLRenderer({
++    canvas,
++    alpha: true,
++    antialias: true,
++    powerPreference: 'high-performance',
++  });
++  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
++  renderer.outputColorSpace = THREE.SRGBColorSpace;
++  renderer.toneMapping = THREE.NeutralToneMapping; // préserve au mieux les couleurs de base
++  renderer.setClearColor(0x000000, 0);
++  return renderer;
++}
++
++/** Environnement de studio pour des reflets métalliques crédibles. */
++export function createEnvironment(renderer: THREE.WebGLRenderer, scene: THREE.Scene) {
++  const pmrem = new THREE.PMREMGenerator(renderer);
++  const room = new RoomEnvironment();
++  const target = pmrem.fromScene(room, 0.04);
++  scene.environment = target.texture;
++  room.dispose();
++  pmrem.dispose();
++  return target;
++}
++
++export function makeRadialTexture(stops: ReadonlyArray<readonly [number, string]>, size = 128) {
++  const c = document.createElement('canvas');
++  c.width = c.height = size;
++  const g = c.getContext('2d')!;
++  const grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
++  stops.forEach(([o, col]) => grad.addColorStop(o, col));
++  g.fillStyle = grad;
++  g.fillRect(0, 0, size, size);
++  const tex = new THREE.CanvasTexture(c);
++  tex.colorSpace = THREE.SRGBColorSpace;
++  return tex;
++}
++
++export function loadImage(src: string): Promise<HTMLImageElement> {
++  return new Promise((resolve, reject) => {
++    const img = new Image();
++    img.onload = () => resolve(img);
++    img.onerror = reject;
++    img.src = src;
++  });
++}
++
++/** Texte centré avec espacement des lettres (compatible tous navigateurs). */
++export function fillSpacedText(
++  g: CanvasRenderingContext2D,
++  text: string,
++  cx: number,
++  y: number,
++  spacing: number,
++): number {
++  const chars = [...text];
++  const widths = chars.map(ch => g.measureText(ch).width);
++  const total = widths.reduce((a, b) => a + b, 0) + spacing * (chars.length - 1);
++  let x = cx - total / 2;
++  g.textAlign = 'left';
++  chars.forEach((ch, i) => {
++    g.fillText(ch, x, y);
++    x += widths[i] + spacing;
++  });
++  return total;
++}
++
++export function disposeObject(root: THREE.Object3D) {
++  root.traverse(obj => {
++    const m = obj as THREE.Mesh;
++    m.geometry?.dispose();
++    const mat = m.material as THREE.Material | THREE.Material[] | undefined;
++    const list = Array.isArray(mat) ? mat : mat ? [mat] : [];
++    list.forEach(mm => {
++      Object.values(mm).forEach(v => {
++        if (v instanceof THREE.Texture) v.dispose();
++      });
++      mm.dispose();
++    });
++  });
++}
+diff --git a/src/styles/main.css b/src/styles/main.css
+index a6ff3b3..08bb489 100644
+--- a/src/styles/main.css
++++ b/src/styles/main.css
+@@ -8 +8,2 @@
+ @import './token.css';
++@import './three.css';
+diff --git a/src/styles/three.css b/src/styles/three.css
+new file mode 100644
+index 0000000..c1270e7
+--- /dev/null
++++ b/src/styles/three.css
+@@ -0,0 +1,55 @@
++/* Rendu 3D (three.js) du booster et du jeton. Chargé après token.css. */
++
++.shell {
++  /* Le canvas du jeton déborde : évite un défilement horizontal sur petit écran. */
++  overflow-x: clip;
++}
++
++/* Booster : le canvas est plus grand que le sachet pour laisser place à la lumière */
++.packet-stage {
++  position: relative;
++  width: min(100%, 300px);
++  aspect-ratio: 3 / 4;
++  margin: -0.5rem auto;
++  pointer-events: none;
++}
++
++.packet-stage canvas {
++  display: block;
++  width: 100%;
++  height: 100%;
++}
++
++/* Jeton : le canvas déborde du bouton pour laisser place au lancer */
++.coin-3d {
++  padding: 0;
++  overflow: visible;
++  border: 0;
++  background: none;
++  box-shadow: none;
++}
++
++.coin-3d::before,
++.coin-3d::after {
++  display: none;
++}
++
++.coin-3d:not(:disabled):hover {
++  filter: none;
++  box-shadow: none;
++}
++
++.coin-scene {
++  position: absolute;
++  top: -150%;
++  left: -80%;
++  width: 260%;
++  height: 400%;
++  pointer-events: none;
++}
++
++.coin-scene canvas {
++  display: block;
++  width: 100%;
++  height: 100%;
++}
